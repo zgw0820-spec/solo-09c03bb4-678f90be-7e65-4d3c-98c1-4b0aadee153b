@@ -266,6 +266,7 @@ class Store:
             "database_type": parsed.metadata.database_type,
             "entries": len(parsed.entries),
             "pointers_resolved": parsed.pointer_count,
+            "layout": parsed.layout,
         }
         with self._lock:
             version = self._commit(

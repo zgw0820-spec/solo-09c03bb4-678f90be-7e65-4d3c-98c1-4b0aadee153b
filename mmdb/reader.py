@@ -3,7 +3,11 @@
 Loading an external database fully validates it before anything is trusted:
 
 * the metadata tail marker ``0xABCDEF`` + ``"MaxMind.com"`` is present;
-* the data section and metadata are separated by 16 zero bytes;
+* the file follows the standard MaxMind DB v2.0 layout — search tree, 16
+  zero separator bytes, data section, metadata tail marker — or the legacy
+  layout of pre-standardization exports of this service (search tree, data
+  section, 16 zero bytes, metadata tail marker); in both layouts
+  data-section pointers count from the first byte of the data section;
 * the IPv4/IPv6 search tree is at most 32/128 levels deep and acyclic
   (a corrupt tree or chained node pointers can otherwise loop a lookup
   forever);
@@ -88,6 +92,8 @@ class ParsedDB(NamedTuple):
     #: number of pointers resolved while decoding (proves pointer reuse)
     pointer_count: int
     max_depth: int
+    #: detected file layout: "standard" (spec) or "legacy" (old exports)
+    layout: str
 
 
 class _Decoder:
@@ -290,6 +296,49 @@ def _read_node(buf: bytes, off: int, record_size: int) -> Tuple[int, int]:
             int.from_bytes(buf[off + 4:off + 8], "big"))
 
 
+def _locate_data_section(buf: bytes, search_tree_size: int,
+                         marker_at: int) -> Tuple[int, int, str]:
+    """Locate the data section by detecting which file layout is in use.
+
+    Standard layout (MaxMind DB v2.0 spec): the 16 zero bytes sit between
+    the search tree and the data section.  Legacy layout (exports of
+    pre-standardization versions of this service, already deployed in the
+    field): the data section directly follows the tree and the 16 zero
+    bytes precede the metadata.  In both layouts data-section pointers
+    count from the first byte of the data section.
+
+    Returns ``(data_start, data_end, layout)``.  When neither separator is
+    intact the file is corrupt: the layout whose separator region is closer
+    to all-zero is the one the file was most plausibly written in, so the
+    reported offset is that file's genuinely first bad separator byte —
+    not an offset produced by parsing it under the wrong layout.
+    """
+    std_sep_at = search_tree_size
+    legacy_sep_at = marker_at - SEPARATOR_LEN
+    # The geometry check in load() guarantees both regions are in-bounds.
+    std_zeros = buf[std_sep_at:std_sep_at + SEPARATOR_LEN].count(0)
+    if std_zeros == SEPARATOR_LEN:
+        return std_sep_at + SEPARATOR_LEN, marker_at, "standard"
+    legacy_zeros = buf[legacy_sep_at:legacy_sep_at + SEPARATOR_LEN].count(0)
+    if legacy_zeros == SEPARATOR_LEN:
+        return search_tree_size, legacy_sep_at, "legacy"
+    std_bad = SEPARATOR_LEN - std_zeros
+    legacy_bad = SEPARATOR_LEN - legacy_zeros
+    if std_bad <= legacy_bad:
+        region, where = std_sep_at, "the search tree and the data section"
+    else:
+        region, where = legacy_sep_at, "the data section and the metadata"
+    for i in range(SEPARATOR_LEN):
+        byte = buf[region + i]
+        if byte != 0:
+            raise MMDBError(
+                region + i,
+                f"separator byte is 0x{byte:02x}, expected 0x00 ({where} "
+                "must be separated by 16 zero bytes)",
+            )
+    raise AssertionError("unreachable: a separator region had no non-zero byte")
+
+
 def load(data: bytes) -> ParsedDB:
     """Validate and parse a MaxMind DB v2.0 file.
 
@@ -307,20 +356,7 @@ def load(data: bytes) -> ParsedDB:
             "(file truncated or not a MaxMind DB)",
         )
 
-    # 2. 16-byte zero separator between data section and metadata
-    sep_start = marker_at - SEPARATOR_LEN
-    if sep_start < 0:
-        raise MMDBError(0, "file too short for the 16-byte zero separator "
-                           "that precedes the metadata marker")
-    for i, byte in enumerate(buf[sep_start:marker_at]):
-        if byte != 0:
-            raise MMDBError(
-                sep_start + i,
-                f"separator byte is 0x{byte:02x}, expected 0x00 (the data "
-                "section and metadata must be separated by 16 zero bytes)",
-            )
-
-    # 3. metadata map (must consume the file exactly to its end)
+    # 2. metadata map (must consume the file exactly to its end)
     meta_start = marker_at + len(MARKER)
     meta_decoder = _Decoder(buf, meta_start, len(buf),
                             restricted=False, pointers_allowed=False)
@@ -372,22 +408,31 @@ def load(data: bytes) -> ParsedDB:
         raise MMDBError(field_pos("languages"),
                         "metadata field 'languages' must be an array of strings")
 
-    # 4. geometry: tree, data section, separator must fit inside the file
+    # 3. geometry: the search tree must fit before the metadata marker,
+    #    leaving room for the 16-byte separator
     max_depth = 32 if ip_version == 4 else 128
     node_bytes = record_size * 2 // 8
     search_tree_size = node_count * node_bytes
-    if search_tree_size > sep_start:
+    if search_tree_size > marker_at - SEPARATOR_LEN:
         raise MMDBError(
             min(search_tree_size, len(buf)),
             f"search tree of {search_tree_size} bytes (node_count={node_count}, "
-            f"record_size={record_size}) extends past the data-section "
-            f"separator at offset {sep_start} (file truncated or metadata corrupt)",
+            f"record_size={record_size}) leaves no room for the 16-byte zero "
+            f"separator before the metadata at offset {marker_at} "
+            "(file truncated or metadata corrupt)",
         )
-    data_start = search_tree_size
-    data_size = sep_start - data_start
+
+    # 4. locate the data section: the position of the 16 zero bytes tells
+    #    the standard layout (search tree, separator, data section) apart
+    #    from the legacy layout of pre-standardization exports of this
+    #    service (search tree, data section, separator); data-section
+    #    pointers count from the data-section start in both
+    data_start, data_end, layout = _locate_data_section(
+        buf, search_tree_size, marker_at)
+    data_size = data_end - data_start
 
     # 5. iterative DFS over the tree with cycle + depth protection
-    decoder = _Decoder(buf, data_start, sep_start,
+    decoder = _Decoder(buf, data_start, data_end,
                        restricted=True, pointers_allowed=True)
     entries: List[Tuple[int, int, Dict[str, Any]]] = []
     states = bytearray(node_count)  # 0 = unseen, 1 = on stack, 2 = done
@@ -456,4 +501,5 @@ def load(data: bytes) -> ParsedDB:
         data_size=data_size,
         pointer_count=decoder.pointer_count,
         max_depth=max_depth,
+        layout=layout,
     )

@@ -1,9 +1,11 @@
 """Deterministic sample .mmdb files shipped with the policy library.
 
-Includes legal databases (28-bit records with single-hop pointer reuse of
-repeated strings and maps, plus 24/32-bit variants and an IPv6 database
-with an IPv4-mapped network) and a set of malformed / truncated files that
-the importer must reject with a byte offset and reason.
+The legal databases use the standard MaxMind DB v2.0 layout (search tree,
+16 zero bytes, data section, metadata tail marker): 28-bit records with
+single-hop pointer reuse of repeated strings and maps, plus 24/32-bit
+variants and an IPv6 database with an IPv4-mapped network.  A set of
+malformed / truncated files exercises the importer's rejection path with
+byte offset and reason.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 
 from mmdb.encoder import MARKER, SEPARATOR_LEN, encode_pointer, encode_simple, pack_header
+from mmdb.reader import load
 from mmdb.writer import export_mmdb, pack_node
 
 from .trie import EMPTY, combined_view, make_leaf, tset
@@ -80,7 +83,9 @@ def _meta(node_count, record_size, ip_version):
 
 
 def _assemble(tree: bytes, data: bytes, meta: dict) -> bytes:
-    return tree + data + b"\x00" * SEPARATOR_LEN + MARKER + encode_simple(meta)
+    """Assemble a sample file in the standard MaxMind DB v2.0 layout:
+    search tree, 16 zero bytes, data section, metadata tail marker."""
+    return tree + b"\x00" * SEPARATOR_LEN + data + MARKER + encode_simple(meta)
 
 
 def _v4_trie():
@@ -110,8 +115,11 @@ def _build() -> dict:
     idx = valid_v4_28.rfind(MARKER)
     bad_magic = valid_v4_28[:idx] + b"\xab\xcd\xee" + valid_v4_28[idx + 3:]
 
-    # non-zero separator byte -> separator violation
-    bad_separator = (valid_v4_28[:idx - 16] + b"\x01" + valid_v4_28[idx - 15:])
+    # non-zero byte in the 16 zero bytes between the search tree and the
+    # data section -> separator violation
+    tree_size = load(valid_v4_28).search_tree_size
+    bad_separator = (valid_v4_28[:tree_size] + b"\x01"
+                     + valid_v4_28[tree_size + 1:])
 
     # tail cut inside the metadata map -> truncation
     bad_truncated = valid_v4_28[:-7]
@@ -172,7 +180,8 @@ def _build() -> dict:
             "data": bad_magic,
         },
         "bad-separator": {
-            "description": "non-zero byte in the 16-byte zero separator",
+            "description": "non-zero byte in the 16-byte zero separator "
+                           "between the search tree and the data section",
             "expect": "error",
             "reason": "separator",
             "data": bad_separator,

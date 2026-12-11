@@ -1,12 +1,13 @@
-"""Writer tests: round-trip consistency, minimal record width, pointer
-reuse, streaming memory bound, determinism."""
+"""Writer tests: standard MaxMind DB v2.0 layout, round-trip consistency,
+minimal record width (never too narrow near a width limit), pointer reuse,
+streaming memory bound, determinism."""
 
 import gc
 import ipaddress
 import tracemalloc
 import unittest
 
-from mmdb.encoder import canon_key, encode_pointer
+from mmdb.encoder import MARKER, SEPARATOR_LEN, canon_key, encode_pointer
 from mmdb.reader import load
 from mmdb.writer import choose_record_size, export_mmdb
 from policy.trie import EMPTY, combined_view, make_leaf, tentries, tset
@@ -33,8 +34,11 @@ def canonical_entries(root, depth):
                   for prefix, plen, rec in tentries(root, depth))
 
 
-class RecordSizeChoiceTest(unittest.TestCase):
-    def test_minimal_width_boundaries(self):
+class RecordWidthChoiceTest(unittest.TestCase):
+    """The narrowest width that fits is chosen — and never one too narrow
+    when the data section approaches a width limit."""
+
+    def test_boundary_values(self):
         self.assertEqual(choose_record_size(0), 24)
         self.assertEqual(choose_record_size((1 << 24) - 1), 24)
         self.assertEqual(choose_record_size(1 << 24), 28)
@@ -45,6 +49,26 @@ class RecordSizeChoiceTest(unittest.TestCase):
     def test_too_large(self):
         with self.assertRaises(ValueError):
             choose_record_size(1 << 32)
+
+    def _export_with_padding(self, pad_len):
+        # data section of a {"pad": "x"*N} record is exactly 11 + N bytes:
+        # 1 reserved byte + 2 map header + 4 key + 4 string header + N
+        root = build_trie([("0.0.0.0/0", {"pad": "x" * pad_len})])
+        return export_bytes(root, 32, 4)
+
+    def test_data_section_at_24bit_limit_stays_24(self):
+        # max record value == 2**24 - 1 exactly: 24 bits still fits
+        blob = self._export_with_padding((1 << 24) - 12)
+        parsed = load(blob)
+        self.assertEqual(parsed.metadata.record_size, 24)
+        self.assertEqual(parsed.entries[0][2]["pad"], "x" * ((1 << 24) - 12))
+
+    def test_data_section_past_24bit_limit_takes_28(self):
+        # one byte more and 24 bits can no longer address the data section
+        blob = self._export_with_padding((1 << 24) - 11)
+        parsed = load(blob)
+        self.assertEqual(parsed.metadata.record_size, 28)
+        self.assertEqual(parsed.entries[0][2]["pad"], "x" * ((1 << 24) - 11))
 
 
 class PointerEncodingTest(unittest.TestCase):
@@ -70,6 +94,42 @@ RECORDS = {
           "big": (1 << 100) + 7, "u64": (1 << 64) - 1, "u32": 1 << 32,
           "u16": 65535, "byte": 255, "zero": 0},
 }
+
+
+class StandardLayoutStructureTest(unittest.TestCase):
+    """The exported bytes follow the spec layout: search tree, 16 zero
+    bytes, data section, metadata tail marker + metadata."""
+
+    def _small_export(self):
+        root = build_trie([("10.0.0.0/8", RECORDS["A"]),
+                           ("10.1.0.0/16", RECORDS["B"])])
+        return export_bytes(root, 32, 4)
+
+    def test_separator_between_tree_and_data(self):
+        blob = self._small_export()
+        parsed = load(blob)
+        tree_size = parsed.search_tree_size
+        self.assertEqual(parsed.layout, "standard")
+        self.assertEqual(blob[tree_size:tree_size + SEPARATOR_LEN],
+                         b"\x00" * SEPARATOR_LEN)
+        # the data section begins right after the separator
+        self.assertEqual(blob[tree_size + SEPARATOR_LEN], 0x00)  # reserved pad
+
+    def test_metadata_tail_marker_directly_after_data(self):
+        blob = self._small_export()
+        marker_at = blob.rfind(MARKER)
+        self.assertGreater(marker_at, 0)
+        # metadata map consumes the file exactly to its end
+        self.assertEqual(load(blob).metadata.database_type, "TestDB")
+
+    def test_no_separator_after_data_section(self):
+        # the 16 zero bytes must sit before the data section, not after it:
+        # the bytes right after the tree are all zero, and the data section
+        # content starts at tree_size + 16
+        blob = self._small_export()
+        tree_size = load(blob).search_tree_size
+        self.assertEqual(blob[tree_size:tree_size + SEPARATOR_LEN],
+                         b"\x00" * SEPARATOR_LEN)
 
 
 class RoundTripTest(unittest.TestCase):

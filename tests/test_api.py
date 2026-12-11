@@ -13,6 +13,11 @@ from policy.service import PolicyHandler
 from policy.store import Store
 from server import PolicyServer
 
+try:
+    from layouttools import to_legacy_layout
+except ImportError:  # pragma: no cover - package-style test invocation
+    from tests.layouttools import to_legacy_layout
+
 
 class APITestCase(unittest.TestCase):
     @classmethod
@@ -64,11 +69,23 @@ class APITestCase(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(body["version"]["version"], 1)
         self.assertEqual(body["import"]["record_size"], 28)
+        self.assertEqual(body["import"]["layout"], "standard")
         self.assertGreater(body["import"]["pointers_resolved"], 0)
 
         status, body = self.req_json("GET", "/v1/versions/1/lookup?ip=10.1.2.3")
         self.assertEqual(status, 200)
         self.assertEqual(body["record"]["country"], "CN")
+        self.assertEqual(body["segment"], "10.1.0.0/16")
+
+    def test_import_legacy_layout_still_accepted(self):
+        """Old exports already deployed in the field keep importing."""
+        legacy = to_legacy_layout(self.samples["valid-v4-28bit"]["data"])
+        status, body = self.req_json("POST", "/v1/import?description=legacy",
+                                     body=legacy)
+        self.assertEqual(status, 201)
+        self.assertEqual(body["import"]["layout"], "legacy")
+        status, body = self.req_json("GET", "/v1/versions/1/lookup?ip=10.1.2.3")
+        self.assertEqual(body["record"]["score"], 91)
         self.assertEqual(body["segment"], "10.1.0.0/16")
 
     def test_import_malformed_reports_offset_reason_and_survives(self):

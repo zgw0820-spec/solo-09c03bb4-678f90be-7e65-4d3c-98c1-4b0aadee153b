@@ -1,4 +1,4 @@
-"""Streaming MaxMind DB v2.0 writer.
+"""Streaming MaxMind DB v2.0 writer (standard file layout).
 
 The export is a generator: the search tree (the bulk of any database) is
 emitted node-by-node with O(tree depth) memory, repeated strings and maps in
@@ -7,6 +7,14 @@ and the narrowest of the 24/28/32-bit record widths that fits the database
 is chosen.  Only the de-duplicated data section is buffered, so exporting a
 large but sparse tree (e.g. scattered /128s inside a /8) adds well under
 16 MiB of memory.
+
+File layout follows the MaxMind DB v2.0 specification::
+
+    [search tree][16 zero bytes][data section][0xABCDEF "MaxMind.com"][metadata]
+
+Data-section pointers (tree record values past ``node_count`` and pointer
+values inside the data section) count from the first byte of the data
+section, i.e. the byte right after the 16 zero separator bytes.
 
 The tree is described by a duck-typed structure so this module stays
 independent of the policy store:
@@ -173,8 +181,9 @@ def export_mmdb(root, *, max_depth: int, ip_version: int,
     """Stream a complete .mmdb file for the given canonical tree.
 
     ``root`` follows the duck-typed node protocol described in the module
-    docstring.  Yields ``bytes`` chunks: tree, data section, 16 zero bytes,
-    metadata tail marker and metadata map.
+    docstring.  Yields ``bytes`` chunks in standard MaxMind DB v2.0 layout:
+    search tree, 16 zero separator bytes, data section, metadata tail
+    marker and metadata map.
     """
     node_count = root.size if hasattr(root, "left") else 1
 
@@ -202,6 +211,12 @@ def export_mmdb(root, *, max_depth: int, ip_version: int,
 
     yield from _stream_tree(root, node_count, record_offsets, record_size)
 
+    # Standard MaxMind DB v2.0 layout: 16 zero bytes separate the search
+    # tree from the data section.  Data-section pointers count from the
+    # first byte of the data section (right after the separator), so the
+    # offsets computed while planning the data section stay valid unchanged.
+    yield b"\x00" * SEPARATOR_LEN
+
     data = bytes(builder.buf)
     for i in range(0, len(data), CHUNK):
         yield data[i:i + CHUNK]
@@ -217,4 +232,4 @@ def export_mmdb(root, *, max_depth: int, ip_version: int,
         "node_count": node_count,
         "record_size": record_size,
     })
-    yield b"\x00" * SEPARATOR_LEN + MARKER + metadata
+    yield MARKER + metadata

@@ -41,7 +41,7 @@
       "size": 242
     },
     {
-      "description": "non-zero byte in the 16-byte zero separator",
+      "description": "non-zero byte in the 16-byte zero separator between the search tree and the data section",
       "expect": "error",
       "filename": "bad-separator.mmdb",
       "name": "bad-separator",

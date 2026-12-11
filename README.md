@@ -8,6 +8,29 @@ and **streaming re-export** of policy data.
 Everything is implemented with the Python 3.11 standard library only — no
 dependencies.
 
+## File layout
+
+Imports and exports use the standard MaxMind DB v2.0 file layout:
+
+```
+[search tree][16 zero bytes][data section][0xABCDEF "MaxMind.com" marker][metadata]
+```
+
+Data-section pointers (tree records past `node_count` and pointer values
+inside the data section) count from the first byte of the data section,
+i.e. the byte right after the 16 zero separator bytes — exactly what
+spec-compliant readers (including the official MaxMind tools) expect, so
+exports can be handed to gateways as-is and databases produced by official
+tooling import cleanly.
+
+Files exported by older versions of this service — which placed the data
+section directly after the search tree and the 16 zero bytes before the
+metadata ("legacy layout") — are still accepted on import: the loader
+detects the layout from the position of the 16 zero bytes and interprets
+pointers relative to the data-section start in both cases, so already
+deployed files keep importing with identical lookup results. New exports
+always use the standard layout.
+
 ## Why the import is safe
 
 A hostile or corrupt `.mmdb` can otherwise hang or crash a gateway (bad tree,
@@ -17,10 +40,14 @@ becomes a version, iteratively and fully bounds-checked:
 | Check | Rejection carries |
 |---|---|
 | metadata tail marker `0xABCDEF` + `"MaxMind.com"` present | byte offset + reason |
-| 16 zero bytes separating data section and metadata | offset of first non-zero byte |
+| 16 zero bytes at the layout's separator position (between search tree and data section, or — legacy files — between data section and metadata) | offset of first non-zero byte |
 | IPv4/IPv6 search tree depth ≤ 32/128, acyclic (3-state DFS) | offset of the offending node/record slot |
 | data section holds only strings, booleans, unsigned integers, maps and **single-hop** pointers (a pointer never points at a pointer) | offset of the offending value |
 | every offset bounds-checked; truncated tails reported | offset where the file ran out |
+
+Offsets are always reported in the file's own layout: a corrupt legacy file
+is diagnosed under the legacy layout and vice versa, never at an offset
+produced by parsing it under the other layout.
 
 Any violation rejects the import with `422 {"error": {"offset", "reason"}}`;
 the process stays alive and every existing version is untouched.
@@ -69,19 +96,23 @@ derives a new version; older versions stay queryable and exportable.
 
 ## Streaming export
 
-`GET /v1/versions/{id}/export` streams a fresh `.mmdb`:
+`GET /v1/versions/{id}/export` streams a fresh `.mmdb` in the standard
+layout described above:
 
 * repeated strings and maps are emitted once and reused through single-hop
   pointers (offset 0 of the data section is reserved so it can never alias
   the empty marker);
-* the narrowest usable record width (24/28/32 bit) is chosen;
+* the narrowest usable record width (24/28/32 bit) is chosen — the width
+  always fits the whole data section, so a data section close to a width
+  limit is never assigned a too-narrow width;
 * the tree is emitted node-by-node with O(depth) memory — exporting
   scattered `/128`s inside a `/8` (≈40k tree nodes) adds ≈0.4 MiB, far
   under the 16 MiB budget;
 * export works on an immutable snapshot in its own thread: a slow
   downloader never blocks lookups or revisions;
 * re-importing an export yields the same networks and records
-  (round-trip tested).
+  (round-trip tested), and a spec-compliant reader reproduces the
+  service's per-version lookups network by network.
 
 IPv4-only versions export as IPv4 databases (32-level tree); versions with
 IPv6 networks export as IPv6 databases (128-level tree) with the IPv4 trie
@@ -108,7 +139,8 @@ Errors are JSON: `{"error": {"code", "message", …}}`; import rejections add
 
 ## Shipped samples
 
-`samples/` (also served under `/v1/samples`, see `samples/manifest.json`):
+`samples/` (also served under `/v1/samples`, see `samples/manifest.json`),
+all in the standard layout:
 
 * `valid-v4-28bit.mmdb` — 28-bit records, repeated strings/maps reused via
   single-hop pointers; `valid-v4-24bit.mmdb`, `valid-v4-32bit.mmdb`;
@@ -143,10 +175,12 @@ docker compose up --build
 python3 -m unittest discover -s tests -v
 ```
 
-63 tests cover the validator (legal + hostile samples, hang-safety), the
-writer (round-trip, minimal record width, pointer reuse, <16 MiB streaming
-memory), the trie semantics, revision batches, journal replay and the HTTP
-API (including slow-download isolation).
+94 tests cover the validator (legal + hostile samples in both layouts,
+hang-safety, true-offset reporting), the writer (standard layout, round-trip,
+minimal record width at the 24-bit boundary, pointer reuse, <16 MiB streaming
+memory), spec-reader consistency of exports, legacy-layout import
+compatibility, the trie semantics, revision batches, journal replay and the
+HTTP API (including slow-download isolation).
 
 ## Layout
 

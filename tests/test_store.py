@@ -1,10 +1,16 @@
-"""Store tests: versioned revisions, batch rejection, import, journal replay."""
+"""Store tests: versioned revisions, batch rejection, import (standard and
+legacy layouts), journal replay."""
 
 import tempfile
 import unittest
 
 from policy.samples import build_samples
 from policy.store import BatchError, Store
+
+try:
+    from layouttools import to_legacy_layout
+except ImportError:  # pragma: no cover - package-style test invocation
+    from tests.layouttools import to_legacy_layout
 
 
 def revise(store, family="ipv4", ops=(), **kw):
@@ -168,6 +174,29 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(self.store.list_versions(), before)
         self.assertEqual(self.store.lookup(1, "10.1.2.3")["record"]["score"], 91)
 
+    def test_import_legacy_layout_same_lookups(self):
+        """Files exported by the previous service version (data section
+        before the 16 zero bytes) import with unchanged lookup results."""
+        standard = self.samples["valid-v4-28bit"]["data"]
+        v_std, summary = self.store.import_mmdb(standard)
+        self.assertEqual(summary["layout"], "standard")
+        v_leg, summary = self.store.import_mmdb(to_legacy_layout(standard))
+        self.assertEqual(summary["layout"], "legacy")
+        self.assertEqual(summary["entries"], 11)
+        for ip in ("10.0.0.1", "10.1.2.3", "10.2.3.4", "192.168.0.7",
+                   "203.0.113.9", "8.8.8.8"):
+            self.assertEqual(self.store.lookup(v_leg.vid, ip)["record"],
+                             self.store.lookup(v_std.vid, ip)["record"], ip)
+
+    def test_import_legacy_layout_v6_mapped(self):
+        standard = self.samples["valid-v6-28bit"]["data"]
+        v_std, _ = self.store.import_mmdb(standard)
+        v_leg, summary = self.store.import_mmdb(to_legacy_layout(standard))
+        self.assertEqual(summary["layout"], "legacy")
+        for ip in ("10.3.3.3", "2001:db8::1", "2001:db8:dead::1"):
+            self.assertEqual(self.store.lookup(v_leg.vid, ip)["record"],
+                             self.store.lookup(v_std.vid, ip)["record"], ip)
+
 
 class JournalTest(unittest.TestCase):
     def test_replay_restores_versions(self):
@@ -192,6 +221,20 @@ class JournalTest(unittest.TestCase):
                              expected)
             self.assertEqual(reopened.lookup(1, "10.9.9.9"), probe_v4)
             self.assertEqual(reopened.lookup(3, "2001:db8:dead::1"), probe_v6)
+            reopened.close()
+
+    def test_replay_restores_legacy_layout_imports(self):
+        """Journals written while importing old (legacy-layout) exports
+        replay with identical lookup results."""
+        legacy = to_legacy_layout(build_samples()["valid-v4-28bit"]["data"])
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            store.import_mmdb(legacy, description="old export from the field")
+            store.close()
+
+            reopened = Store(tmp)
+            self.assertEqual(reopened.lookup(1, "10.1.2.3")["record"]["score"], 91)
+            self.assertEqual(reopened.lookup(1, "192.168.0.9")["record"]["score"], 85)
             reopened.close()
 
 

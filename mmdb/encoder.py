@@ -13,7 +13,8 @@ from __future__ import annotations
 #: Metadata tail marker: 0xABCDEF followed by the ASCII string "MaxMind.com".
 MARKER = b"\xab\xcd\xefMaxMind.com"
 
-#: Number of zero bytes separating the data section from the metadata.
+#: Number of zero bytes separating the search tree from the data section
+#: (MaxMind DB v2.0 standard layout).
 SEPARATOR_LEN = 16
 
 # Type numbers (control byte, top 3 bits) -----------------------------------
